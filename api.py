@@ -6,7 +6,6 @@ import yt_dlp
 
 app = Flask(__name__)
 
-# Root folder mein cookies.txt mile toh automatic use karega
 COOKIES_FILE = "cookies.txt" if os.path.exists("cookies.txt") else None
 
 
@@ -15,12 +14,44 @@ def get_ydl_opts():
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "best[ext=mp4][height<=480]/best[ext=mp4]/best",
+        "format": "best[ext=mp4][height<=480]/best[ext=mp4]/18/best",
         "geo_bypass": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "tv_embedded", "web"],
+            }
+        },
     }
     if COOKIES_FILE:
         opts["cookiefile"] = COOKIES_FILE
     return opts
+
+
+def pick_best_mp4_url(info):
+    direct_url = info.get("url", "")
+    if direct_url and info.get("ext") == "mp4":
+        return direct_url
+
+    formats = info.get("formats") or []
+    # 1. Progressive MP4 (audio + video combined, like format 18 / 360p / 480p)
+    prog_mp4 = [
+        f for f in formats
+        if f.get("ext") == "mp4"
+        and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") not in (None, "none")
+        and f.get("url")
+    ]
+    if prog_mp4:
+        prog_mp4.sort(key=lambda x: x.get("height") or 0)
+        chosen = next((f for f in prog_mp4 if (f.get("height") or 0) >= 360), prog_mp4[-1])
+        return chosen.get("url", "")
+
+    # 2. Fallback: any format with direct URL
+    any_valid = [f for f in formats if f.get("url") and f.get("vcodec") not in (None, "none")]
+    if any_valid:
+        return any_valid[0].get("url", "")
+
+    return direct_url
 
 
 @app.route("/", methods=["GET"])
@@ -57,20 +88,7 @@ def get_video():
             channel = info.get("uploader") or info.get("channel") or "Unknown"
             duration = int(info.get("duration") or 0)
             thumbnail = info.get("thumbnail", "")
-            direct_url = info.get("url", "")
-
-            if not direct_url and info.get("formats"):
-                mp4_formats = [
-                    f for f in info["formats"]
-                    if f.get("ext") == "mp4"
-                    and f.get("acodec") != "none"
-                    and f.get("vcodec") != "none"
-                    and f.get("url")
-                ]
-                if mp4_formats:
-                    mp4_formats.sort(key=lambda x: x.get("height") or 0)
-                    chosen = next((f for f in mp4_formats if (f.get("height") or 0) >= 360), mp4_formats[-1])
-                    direct_url = chosen.get("url", "")
+            direct_url = pick_best_mp4_url(info)
 
             base_host = request.host_url.rstrip("/")
             proxy_stream_url = f"{base_host}/stream?id={video_id}" if video_id else direct_url
@@ -100,17 +118,7 @@ def stream_video():
     try:
         with yt_dlp.YoutubeDL(get_ydl_opts()) as ydl:
             info = ydl.extract_info(yt_url, download=False)
-            direct_url = info.get("url", "")
-            if not direct_url and info.get("formats"):
-                mp4s = [
-                    f for f in info["formats"]
-                    if f.get("ext") == "mp4"
-                    and f.get("acodec") != "none"
-                    and f.get("vcodec") != "none"
-                    and f.get("url")
-                ]
-                if mp4s:
-                    direct_url = mp4s[0]["url"]
+            direct_url = pick_best_mp4_url(info)
 
         if not direct_url:
             return jsonify({"ok": False, "error": "Stream URL unavailable"}), 404
@@ -141,4 +149,4 @@ def stream_video():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
-  
+    
