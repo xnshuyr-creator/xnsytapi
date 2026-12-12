@@ -14,8 +14,8 @@ def get_ydl_opts(use_custom_clients=True):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "best[ext=mp4][height<=480]/best[ext=mp4]/18/best",
         "geo_bypass": True,
+        "ignore_no_formats_error": True,
     }
     if COOKIES_FILE:
         opts["cookiefile"] = COOKIES_FILE
@@ -36,19 +36,17 @@ def extract_with_fallback(target_url):
                 info = ydl.extract_info(target_url, download=False)
                 if "entries" in info and info["entries"]:
                     info = info["entries"][0]
-                if info:
+                if info and (info.get("formats") or info.get("url")):
                     return info
         except Exception as e:
             last_err = e
-    raise last_err or RuntimeError("Failed to extract video info")
+    raise last_err or RuntimeError("Failed to extract video formats")
 
 
 def pick_best_mp4_url(info):
-    direct_url = info.get("url", "")
-    if direct_url and info.get("ext") == "mp4":
-        return direct_url
-
     formats = info.get("formats") or []
+
+    # 1. Combined MP4 (audio + video dono ek hi file mein)
     prog_mp4 = [
         f for f in formats
         if f.get("ext") == "mp4"
@@ -58,14 +56,31 @@ def pick_best_mp4_url(info):
     ]
     if prog_mp4:
         prog_mp4.sort(key=lambda x: x.get("height") or 0)
-        chosen = next((f for f in prog_mp4 if (f.get("height") or 0) >= 360), prog_mp4[-1])
+        chosen = next((f for f in prog_mp4 if 360 <= (f.get("height") or 0) <= 720), prog_mp4[-1])
         return chosen.get("url", "")
 
-    any_valid = [f for f in formats if f.get("url") and f.get("vcodec") not in (None, "none")]
-    if any_valid:
-        return any_valid[0].get("url", "")
+    # 2. Koi bhi combined audio + video format (webm/mp4)
+    prog_any = [
+        f for f in formats
+        if f.get("acodec") not in (None, "none")
+        and f.get("vcodec") not in (None, "none")
+        and f.get("url")
+    ]
+    if prog_any:
+        prog_any.sort(key=lambda x: x.get("height") or 0)
+        return prog_any[-1].get("url", "")
 
-    return direct_url
+    # 3. Fallback: direct video stream ya root url
+    vid_only = [
+        f for f in formats
+        if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("url")
+    ]
+    if vid_only:
+        vid_only.sort(key=lambda x: x.get("height") or 0)
+        chosen = next((f for f in vid_only if (f.get("height") or 0) <= 480), vid_only[0])
+        return chosen.get("url", "")
+
+    return info.get("url", "")
 
 
 @app.route("/", methods=["GET"])
@@ -98,6 +113,9 @@ def get_video():
         duration = int(info.get("duration") or 0)
         thumbnail = info.get("thumbnail", "")
         direct_url = pick_best_mp4_url(info)
+
+        if not direct_url:
+            return jsonify({"ok": False, "error": "No playable stream URL found for this video"}), 404
 
         base_host = request.host_url.rstrip("/")
         proxy_stream_url = f"{base_host}/stream?id={video_id}" if video_id else direct_url
