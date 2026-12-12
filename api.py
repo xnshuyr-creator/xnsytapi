@@ -3,8 +3,11 @@ import os
 import re
 import time
 import shutil
+import secrets
 import logging
+import tempfile
 import threading
+
 from urllib.parse import urlencode
 
 import requests
@@ -20,30 +23,60 @@ from flask import (
 
 app = Flask(__name__)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("XNS-API")
+VERSION = "5.0"
 
-VERSION = "4.0"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("XNS-V5")
+
+CACHE = {}
 CACHE_TTL = 120
 CACHE_LIMIT = 100
 
-CACHE = {}
 LOCK = threading.RLock()
+EXTRACT_LOCK = threading.Lock()
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
+API_KEY = os.environ.get("XNS_API_KEY", "")
 
-# ==============================
-# XNS CACHE SYSTEM
-# ==============================
+
+# ==========================
+# API SECURITY
+# ==========================
+
+@app.before_request
+def authenticate():
+
+    if request.path in ("/", "/health"):
+        return None
+
+    if not API_KEY:
+        return jsonify({
+            "ok": False,
+            "error": "API_KEY_NOT_CONFIGURED"
+        }), 503
+
+    supplied = request.headers.get("X-API-Key", "")
+
+    if not secrets.compare_digest(supplied, API_KEY):
+        return jsonify({
+            "ok": False,
+            "error": "UNAUTHORIZED"
+        }), 401
+
+
+# ==========================
+# CACHE SYSTEM
+# ==========================
 
 def cache_get(key):
+
     with LOCK:
         item = CACHE.get(key)
 
         if item:
-            if time.time() - item["time"] < CACHE_TTL:
-                return item["data"]
+            if time.monotonic() - item[0] < CACHE_TTL:
+                return item[1]
 
             CACHE.pop(key, None)
 
@@ -51,62 +84,57 @@ def cache_get(key):
 
 
 def cache_set(key, data):
+
     with LOCK:
+
         if len(CACHE) >= CACHE_LIMIT:
             CACHE.pop(next(iter(CACHE)), None)
 
-        CACHE[key] = {
-            "time": time.time(),
-            "data": data
-        }
+        CACHE[key] = (time.monotonic(), data)
 
 
-# ==============================
-# ERROR HANDLING
-# ==============================
+# ==========================
+# ERROR CLASSIFICATION
+# ==========================
 
-def error_reason(error):
+def classify_error(error):
+
     msg = str(error).lower()
 
-    if "sign in" in msg or "not a bot" in msg:
-        return "YOUTUBE_ACCESS_RESTRICTED"
+    if "not a bot" in msg or "sign in" in msg:
+        return "YOUTUBE_ACCESS_RESTRICTED", 502
+
+    if "cookie" in msg:
+        return "COOKIE_CONFIGURATION_ERROR", 503
 
     if "requested format" in msg:
-        return "FORMAT_UNAVAILABLE"
-
-    if "403" in msg:
-        return "UPSTREAM_FORBIDDEN"
+        return "FORMAT_UNAVAILABLE", 502
 
     if "429" in msg:
-        return "RATE_LIMITED"
+        return "RATE_LIMITED", 429
 
-    if "javascript" in msg or "signature" in msg:
-        return "EXTRACTOR_COMPATIBILITY_ERROR"
+    if "403" in msg:
+        return "UPSTREAM_FORBIDDEN", 502
 
-    if "timed out" in msg or "timeout" in msg:
-        return "UPSTREAM_TIMEOUT"
+    if "timeout" in msg or "timed out" in msg:
+        return "UPSTREAM_TIMEOUT", 504
 
     if "private video" in msg:
-        return "PRIVATE_VIDEO"
+        return "PRIVATE_VIDEO", 403
 
-    if "unavailable" in msg:
-        return "VIDEO_UNAVAILABLE"
-
-    return "EXTRACTION_FAILED"
+    return "EXTRACTION_FAILED", 502
 
 
-# ==============================
+# ==========================
 # QUERY PROCESSOR
-# ==============================
+# ==========================
 
 def get_target(query):
+
     query = query.strip()
 
     if VIDEO_ID.fullmatch(query):
-        return (
-            "https://www.youtube.com/watch?v="
-            + query
-        )
+        return "https://www.youtube.com/watch?v=" + query
 
     match = re.search(
         r"(?:v=|youtu\.be/|shorts/)"
@@ -123,139 +151,194 @@ def get_target(query):
     return "ytsearch1:" + query
 
 
-# ==============================
+# ==========================
 # EXTRACTION ENGINE
-# ==============================
+# ==========================
 
-def extract_video(query, audio=False):
+def extract_media(query, audio=False):
 
     target = get_target(query)
 
-    key = ("audio:" if audio else "video:") + target
+    prefix = "audio:" if audio else "video:"
+    key = prefix + target
 
     cached = cache_get(key)
 
     if cached:
         return cached
 
-    options = {
-        "quiet": True,
-        "no_warnings": False,
-        "noplaylist": True,
-        "socket_timeout": 20,
-        "retries": 1,
-        "extractor_retries": 1,
-        "cachedir": False,
-        "skip_download": True,
+    with EXTRACT_LOCK:
 
-        "format": (
-            "bestaudio/best"
-            if audio else
-            "best[ext=mp4]/best"
-        )
-    }
+        cached = cache_get(key)
 
-    # Detect available JS runtime
+        if cached:
+            return cached
 
-    deno = shutil.which("deno")
-    node = shutil.which("node")
-
-    if deno:
-        options["js_runtimes"] = {
-            "deno": {"path": deno}
+        options = {
+            "quiet": True,
+            "no_warnings": False,
+            "noplaylist": True,
+            "socket_timeout": 20,
+            "retries": 0,
+            "extractor_retries": 0,
+            "cachedir": False,
+            "skip_download": True,
+            "format": (
+                "bestaudio/best"
+                if audio else
+                "best[ext=mp4]/best"
+            )
         }
 
-    elif node:
-        options["js_runtimes"] = {
-            "node": {"path": node}
-        }
+        deno = shutil.which("deno")
+        node = shutil.which("node")
 
-    logger.info("Extracting: %s", target)
+        if deno:
+            options["js_runtimes"] = {
+                "deno": {"path": deno}
+            }
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(
-            target,
-            download=False
-        )
+        elif node:
+            options["js_runtimes"] = {
+                "node": {"path": node}
+            }
 
-    if not info:
-        raise RuntimeError("No video found")
+        cookie_path = None
 
-    if "entries" in info:
-        entries = [
-            entry
-            for entry in info["entries"]
-            if entry
-        ]
+        try:
 
-        if not entries:
-            raise RuntimeError(
-                "No search results"
+            cookies = os.environ.get("YOUTUBE_COOKIES", "")
+
+            if cookies:
+
+                cookies = cookies.replace("\r\n", "\n")
+
+                if not cookies.startswith((
+                    "# Netscape HTTP Cookie File",
+                    "# HTTP Cookie File"
+                )):
+                    raise RuntimeError(
+                        "Invalid cookie file format"
+                    )
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix="xns_",
+                    suffix=".txt",
+                    delete=False
+                ) as f:
+
+                    cookie_path = f.name
+                    f.write(cookies)
+
+                os.chmod(cookie_path, 0o600)
+
+                options["cookiefile"] = cookie_path
+
+            logger.info(
+                "Authentication configured: %s",
+                bool(options.get("cookiefile"))
             )
 
-        info = entries[0]
+            with yt_dlp.YoutubeDL(options) as ydl:
 
-    if not info.get("url"):
-        raise RuntimeError(
-            "No playable stream available"
-        )
+                info = ydl.extract_info(
+                    target,
+                    download=False
+                )
 
-    cache_set(key, info)
+            if not info:
+                raise RuntimeError("No result found")
 
-    if info.get("id"):
-        canonical = get_target(info["id"])
+            if "entries" in info:
 
-        cache_set(
-            ("audio:" if audio else "video:")
-            + canonical,
-            info
-        )
+                entries = [
+                    entry
+                    for entry in info["entries"]
+                    if entry
+                ]
 
-    return info
+                if not entries:
+                    raise RuntimeError("No search results")
+
+                info = entries[0]
+
+            if not info.get("url"):
+                raise RuntimeError("No playable format")
+
+            cache_set(key, info)
+
+            if info.get("id"):
+                cache_set(
+                    prefix + get_target(info["id"]),
+                    info
+                )
+
+            return info
+
+        finally:
+
+            if cookie_path:
+
+                try:
+                    os.remove(cookie_path)
+
+                except OSError:
+                    logger.warning(
+                        "Temporary file cleanup failed"
+                    )
 
 
-# ==============================
-# HOME
-# ==============================
+# ==========================
+# HOME ENDPOINT
+# ==========================
 
 @app.route("/")
 def home():
+
     return jsonify({
         "ok": True,
         "name": "XNS YOUTUBE API",
+        "developer": "XNS",
         "version": VERSION,
         "status": "ONLINE",
-        "developer": "XNS",
+        "authentication_required": True,
         "endpoints": {
-            "video": "/video?query=32aan",
-            "audio": "/audio?query=32aan",
-            "stream": "/stream?id=VIDEO_ID",
-            "health": "/health"
+            "health": "/health",
+            "video": "/video?query=SONG",
+            "audio": "/audio?query=SONG",
+            "stream": "/stream?id=VIDEO_ID"
         }
     })
 
 
-# ==============================
-# HEALTH CHECK
-# ==============================
+# ==========================
+# HEALTH ENDPOINT
+# ==========================
 
 @app.route("/health")
 def health():
+
     return jsonify({
         "ok": True,
-        "status": "running",
         "version": VERSION,
+        "status": "running",
         "yt_dlp": yt_dlp.version.__version__,
-        "node": bool(shutil.which("node")),
         "deno": bool(shutil.which("deno")),
+        "node": bool(shutil.which("node")),
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "cookies_configured": bool(
+            os.environ.get("YOUTUBE_COOKIES")
+        ),
+        "api_key_configured": bool(API_KEY),
         "cache_entries": len(CACHE)
     })
 
 
-# ==============================
-# VIDEO / AUDIO API
-# ==============================
+# ==========================
+# MEDIA RESPONSE
+# ==========================
 
 def media_response(audio=False):
 
@@ -266,27 +349,20 @@ def media_response(audio=False):
         or ""
     ).strip()
 
-    if not query:
+    if not query or len(query) > 500:
         return jsonify({
             "ok": False,
-            "error": "Missing query"
-        }), 400
-
-    if len(query) > 500:
-        return jsonify({
-            "ok": False,
-            "error": "Query too long"
+            "error": "INVALID_QUERY"
         }), 400
 
     try:
-        info = extract_video(query, audio)
+
+        info = extract_media(query, audio)
 
         vid = info["id"]
 
-        base = request.host_url.rstrip("/")
-
         stream_url = (
-            base + "/stream?"
+            "/stream?"
             + urlencode({
                 "id": vid,
                 "type": "audio" if audio else "video"
@@ -295,8 +371,8 @@ def media_response(audio=False):
 
         return jsonify({
             "ok": True,
-            "engine": "yt-dlp",
             "version": VERSION,
+            "engine": "yt-dlp",
             "video_id": vid,
             "title": info.get("title"),
             "channel": info.get("uploader"),
@@ -308,86 +384,66 @@ def media_response(audio=False):
             "stream_url": stream_url,
             "download_url": stream_url,
             "watch_url": (
-                "https://www.youtube.com/watch?v="
-                + vid
+                "https://www.youtube.com/watch?v=" + vid
             )
         })
 
     except Exception as e:
 
-        logger.exception("Extraction failed")
+        reason, status = classify_error(e)
 
-        reason = error_reason(e)
-
-        status = 502
-
-        if reason == "RATE_LIMITED":
-            status = 429
-
-        elif reason == "UPSTREAM_TIMEOUT":
-            status = 504
+        logger.warning("Extraction failed: %s", reason)
 
         return jsonify({
             "ok": False,
+            "version": VERSION,
             "error": reason,
             "error_type": type(e).__name__,
-            "engine": "yt-dlp",
-            "version": VERSION,
             "search_url": (
                 "https://www.youtube.com/results?"
-                + urlencode({
-                    "search_query": query
-                })
-            ),
-            "message": "See Railway logs for details"
+                + urlencode({"search_query": query})
+            )
         }), status
 
 
 @app.route("/video")
 def video():
-    return media_response(audio=False)
+    return media_response(False)
 
 
 @app.route("/audio")
 def audio():
-    return media_response(audio=True)
+    return media_response(True)
 
 
-# ==============================
-# STREAM ENGINE
-# ==============================
+# ==========================
+# STREAM ENDPOINT
+# ==========================
 
 @app.route("/stream")
 def stream():
 
     vid = request.args.get("id", "").strip()
 
-    audio_mode = (
-        request.args.get("type") == "audio"
-    )
+    audio = request.args.get("type") == "audio"
 
     if not VIDEO_ID.fullmatch(vid):
         return jsonify({
             "ok": False,
-            "error": "Invalid video ID"
+            "error": "INVALID_VIDEO_ID"
         }), 400
 
     upstream = None
 
     try:
-        info = extract_video(
-            vid,
-            audio=audio_mode
-        )
 
-        headers = dict(
-            info.get("http_headers") or {}
-        )
+        info = extract_media(vid, audio)
+
+        headers = dict(info.get("http_headers") or {})
+        headers["Accept-Encoding"] = "identity"
 
         if request.headers.get("Range"):
-            headers["Range"] = (
-                request.headers["Range"]
-            )
+            headers["Range"] = request.headers["Range"]
 
         upstream = requests.get(
             info["url"],
@@ -399,10 +455,11 @@ def stream():
         upstream.raise_for_status()
 
         def generate():
+
             try:
-                for chunk in upstream.iter_content(
-                    chunk_size=65536
-                ):
+
+                for chunk in upstream.iter_content(65536):
+
                     if chunk:
                         yield chunk
 
@@ -421,54 +478,48 @@ def stream():
             "Content-Range",
             "Accept-Ranges"
         ):
-            if name in upstream.headers:
-                response_headers[name] = (
-                    upstream.headers[name]
-                )
 
-        return Response(
+            if name in upstream.headers:
+                response_headers[name] = upstream.headers[name]
+
+        response = Response(
             stream_with_context(generate()),
             status=upstream.status_code,
             headers=response_headers
         )
+
+        response.call_on_close(upstream.close)
+
+        return response
 
     except Exception as e:
 
         if upstream is not None:
             upstream.close()
 
-        logger.exception("Streaming failed")
+        reason, status = classify_error(e)
 
         return jsonify({
             "ok": False,
-            "error": error_reason(e),
-            "error_type": type(e).__name__,
-            "watch_url": (
-                "https://www.youtube.com/watch?v="
-                + vid
-            )
-        }), 502
+            "error": reason
+        }), status
 
 
-# ==============================
-# START SERVER
-# ==============================
+# ==========================
+# SERVER START
+# ==========================
 
 if __name__ == "__main__":
 
-    port = int(
-        os.environ.get("PORT", 5000)
-    )
-
-    print("==============================")
-    print(" XNS YOUTUBE API V4")
-    print(" SERVER STARTED")
-    print("==============================")
+    print("================================")
+    print("       XNS YOUTUBE API V5")
+    print("       DEVELOPED BY XNS")
+    print("================================")
 
     app.run(
         host="0.0.0.0",
-        port=port,
+        port=int(os.environ.get("PORT", 8080)),
         debug=False,
         threaded=True
-        )
-        
+    )
+    
