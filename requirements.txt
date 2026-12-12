@@ -1,3 +1,6 @@
 flask
 gunicorn
 yt-dlp[default] @ https://github.com/yt-dlp/yt-dlp/archive/master.tar.gz
+bgutil-ytdlp-pot-provider
+pytubefix
+requests
