@@ -9,22 +9,38 @@ app = Flask(__name__)
 COOKIES_FILE = "cookies.txt" if os.path.exists("cookies.txt") else None
 
 
-def get_ydl_opts():
+def get_ydl_opts(use_custom_clients=True):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "format": "best[ext=mp4][height<=480]/best[ext=mp4]/18/best",
         "geo_bypass": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "tv_embedded", "web"],
-            }
-        },
     }
     if COOKIES_FILE:
         opts["cookiefile"] = COOKIES_FILE
+    if use_custom_clients:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["tv_embedded", "ios", "mweb", "web"],
+            }
+        }
     return opts
+
+
+def extract_with_fallback(target_url):
+    last_err = None
+    for custom_flag in (True, False):
+        try:
+            with yt_dlp.YoutubeDL(get_ydl_opts(use_custom_clients=custom_flag)) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+                if "entries" in info and info["entries"]:
+                    info = info["entries"][0]
+                if info:
+                    return info
+        except Exception as e:
+            last_err = e
+    raise last_err or RuntimeError("Failed to extract video info")
 
 
 def pick_best_mp4_url(info):
@@ -33,7 +49,6 @@ def pick_best_mp4_url(info):
         return direct_url
 
     formats = info.get("formats") or []
-    # 1. Progressive MP4 (audio + video combined, like format 18 / 360p / 480p)
     prog_mp4 = [
         f for f in formats
         if f.get("ext") == "mp4"
@@ -46,7 +61,6 @@ def pick_best_mp4_url(info):
         chosen = next((f for f in prog_mp4 if (f.get("height") or 0) >= 360), prog_mp4[-1])
         return chosen.get("url", "")
 
-    # 2. Fallback: any format with direct URL
     any_valid = [f for f in formats if f.get("url") and f.get("vcodec") not in (None, "none")]
     if any_valid:
         return any_valid[0].get("url", "")
@@ -59,6 +73,7 @@ def home():
     return jsonify({
         "status": "online",
         "service": "XNS Video API",
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "cookies_loaded": bool(COOKIES_FILE),
         "endpoints": {
             "search_video": "/video?query=<song name>",
@@ -75,34 +90,28 @@ def get_video():
 
     try:
         search_target = query if query.startswith(("http://", "https://")) else f"ytsearch1:{query}"
-        with yt_dlp.YoutubeDL(get_ydl_opts()) as ydl:
-            info = ydl.extract_info(search_target, download=False)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
+        info = extract_with_fallback(search_target)
 
-            if not info:
-                return jsonify({"ok": False, "error": "No video found"}), 404
+        video_id = info.get("id", "")
+        title = info.get("title", query)
+        channel = info.get("uploader") or info.get("channel") or "Unknown"
+        duration = int(info.get("duration") or 0)
+        thumbnail = info.get("thumbnail", "")
+        direct_url = pick_best_mp4_url(info)
 
-            video_id = info.get("id", "")
-            title = info.get("title", query)
-            channel = info.get("uploader") or info.get("channel") or "Unknown"
-            duration = int(info.get("duration") or 0)
-            thumbnail = info.get("thumbnail", "")
-            direct_url = pick_best_mp4_url(info)
+        base_host = request.host_url.rstrip("/")
+        proxy_stream_url = f"{base_host}/stream?id={video_id}" if video_id else direct_url
 
-            base_host = request.host_url.rstrip("/")
-            proxy_stream_url = f"{base_host}/stream?id={video_id}" if video_id else direct_url
-
-            return jsonify({
-                "ok": True,
-                "video_id": video_id,
-                "title": title,
-                "channel": channel,
-                "duration": duration,
-                "thumbnail": thumbnail,
-                "url": direct_url,
-                "stream_url": proxy_stream_url
-            })
+        return jsonify({
+            "ok": True,
+            "video_id": video_id,
+            "title": title,
+            "channel": channel,
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "url": direct_url,
+            "stream_url": proxy_stream_url
+        })
 
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -116,9 +125,8 @@ def stream_video():
 
     yt_url = f"https://www.youtube.com/watch?v={video_id}"
     try:
-        with yt_dlp.YoutubeDL(get_ydl_opts()) as ydl:
-            info = ydl.extract_info(yt_url, download=False)
-            direct_url = pick_best_mp4_url(info)
+        info = extract_with_fallback(yt_url)
+        direct_url = pick_best_mp4_url(info)
 
         if not direct_url:
             return jsonify({"ok": False, "error": "Stream URL unavailable"}), 404
